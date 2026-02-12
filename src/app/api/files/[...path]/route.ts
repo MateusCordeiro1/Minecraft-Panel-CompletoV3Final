@@ -31,7 +31,9 @@ export async function GET(request: Request, { params }: { params: { path: string
     }
 
     try {
+        console.log(`[File API GET] Acessando caminho: ${requestedPath}`); // Log do caminho
         const stats = await fsp.stat(requestedPath);
+        console.log(`[File API GET] Stats para ${requestedPath}: isDirectory=${stats.isDirectory()}, isFile=${stats.isFile()}`); // Log dos stats
 
         if (stats.isDirectory()) {
             const dirents = await fsp.readdir(requestedPath, { withFileTypes: true });
@@ -66,10 +68,10 @@ export async function GET(request: Request, { params }: { params: { path: string
         return NextResponse.json({ message: 'Tipo de arquivo não suportado.' }, { status: 400 });
 
     } catch (error: any) {
+        console.error('File API Error:', error); // Manter o log de erro
         if (error.code === 'ENOENT') {
             return NextResponse.json({ message: 'Caminho não encontrado.' }, { status: 404 });
         }
-        console.error('File API Error:', error);
         return NextResponse.json({ message: `Falha ao acessar o caminho: ${error.message}` }, { status: 500 });
     }
 }

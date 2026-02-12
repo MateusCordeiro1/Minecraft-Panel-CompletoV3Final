@@ -68,205 +68,236 @@ async function main() {
         } catch (error) { res.status(500).json({ message: error.message }); }
     });
 
-    io.on('connection', (socket) => {
-        const emit = (ev, data) => socket.emit(ev, data);
-        const logToPanel = (serverName, message) => emit('console-output', { serverName, output: `[PAINEL] ${message}\n` });
+io.on('connection', (socket) => {
+    const emit = (ev, data) => socket.emit(ev, data);
+    const logToPanel = (serverName, message) => emit('console-output', { serverName, output: `[PAINEL] ${message}\n` });
 
-        socket.on('get-initial-data', () => emit('existing-servers', { servers: getExistingServers(), running: Object.keys(runningServers) }));
+    socket.on('get-initial-data', () => emit('existing-servers', { servers: getExistingServers(), running: Object.keys(runningServers) }));
 
-        socket.on('get-versions-for-type', async (type) => {
-            try {
-                let versions = [];
-                if (type === 'vanilla') {
-                    const r = await axios.get('https://launchermeta.mojang.com/mc/game/version_manifest.json');
-                    versions = r.data.versions.filter(v => v.type === 'release').map(v => v.id);
-                } else if (type === 'paper') {
-                    const r = await axios.get('https://api.papermc.io/v2/projects/paper');
-                    versions = r.data.versions.reverse();
-                } else if (type === 'purpur') {
-                    const r = await axios.get('https://api.purpurmc.org/v2/purpur');
-                    versions = r.data.versions.reverse();
-                } else if (type === 'fabric') {
-                    const r = await axios.get('https://meta.fabricmc.net/v2/versions/game');
-                    versions = r.data.filter(v => v.stable === true).map(v => v.version);
-                } else if (type === 'forge') {
+    socket.on('get-versions-for-type', async (type) => {
+        try {
+            let versions = [];
+            if (type === 'vanilla') {
+                const r = await axios.get('https://launchermeta.mojang.com/mc/game/version_manifest.json');
+                versions = r.data.versions.filter(v => v.type === 'release').map(v => v.id);
+            } else if (type === 'paper') {
+                const r = await axios.get('https://api.papermc.io/v2/projects/paper');
+                versions = r.data.versions.reverse();
+            } else if (type === 'purpur') {
+                const r = await axios.get('https://api.purpurmc.org/v2/purpur');
+                versions = r.data.versions.reverse();
+            } else if (type === 'fabric') {
+                const r = await axios.get('https://meta.fabricmc.net/v2/versions/game');
+                versions = r.data.filter(v => v.stable === true).map(v => v.version);
+            } else if (type === 'forge') {
+                try {
+                    const r = await axios.get('https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml');
+                    const versionRegex = /<version>(.*?)<\/version>/g;
+                    versions = [...r.data.matchAll(versionRegex)]
+                        .map(m => m[1])
+                        .filter(v => /^\d+\.\d+/.test(v) && !v.includes('prerelease'))
+                        .sort(compareVersions);
+                } catch (err) {
+                    console.error('Error fetching forge versions, falling back to local file:', err.message);
                     try {
-                        const r = await axios.get('https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml');
-                        const versionRegex = /<version>(.*?)<\/version>/g;
-                        versions = [...r.data.matchAll(versionRegex)]
-                            .map(m => m[1])
-                            .filter(v => /^\d+\.\d+/.test(v) && !v.includes('prerelease'))
-                            .sort(compareVersions);
-                    } catch (err) {
-                        console.error('Error fetching forge versions, falling back to local file:', err.message);
-                        try {
-                            const data = fs.readFileSync(path.join(BASE_DIR, 'versoes_forge_disponiveis.txt'), 'utf8');
-                            versions = data.split('\n').map(v => v.trim()).filter(Boolean).sort(compareVersions);
-                        } catch (readErr) {
-                            console.error('Error reading versoes_forge_disponiveis.txt:', readErr.message);
-                            versions = [];
-                        }
+                        const data = fs.readFileSync(path.join(BASE_DIR, 'versoes_forge_disponiveis.txt'), 'utf8');
+                        versions = data.split('\n').map(v => v.trim()).filter(Boolean).sort(compareVersions);
+                    } catch (readErr) {
+                        console.error('Error reading versoes_forge_disponiveis.txt:', readErr.message);
+                        versions = [];
                     }
-                } else if (type === 'neoforge') {
-                     const r = await axios.get('https://maven.neoforged.net/net/neoforged/neoforge/maven-metadata.xml');
-                     const versionRegex = /<version>(.*?)<\/version>/g;
-                     versions = [...r.data.matchAll(versionRegex)].map(m => m[1]).reverse();
-                } else if (type === 'spigot') {
-                    versions = [];
                 }
-                emit('version-list', { type, versions });
-            } catch (e) {
-                console.error(`Falha ao buscar versões para ${type}:`, e.message);
-                emit('version-list', { type, versions: [], error: 'Falha ao buscar versões' });
+            } else if (type === 'neoforge') {
+                 const r = await axios.get('https://maven.neoforged.net/net/neoforged/neoforge/maven-metadata.xml');
+                 const versionRegex = /<version>(.*?)<\/version>/g;
+                 versions = [...r.data.matchAll(versionRegex)].map(m => m[1]).reverse();
+            } else if (type === 'spigot') {
+                const r = await axios.get('https://hub.spigotmc.org/versions/');
+                const versionRegex = /href="((?:\d+\.)+\d+)\.json"/g;
+                versions = [...r.data.matchAll(versionRegex)].map(m => m[1]).sort(compareVersions);
             }
-        });
+            emit('version-list', { type, versions });
+        } catch (e) {
+            console.error(`Falha ao buscar versões para ${type}:`, e.message);
+            emit('version-list', { type, versions: [], error: 'Falha ao buscar versões' });
+        }
+    });
 
-        socket.on('start-server', ({ serverName }) => {
-            if (runningServers[serverName]) return logToPanel(serverName, 'Servidor já está em execução.');
-            const serverDir = path.join(BASE_DIR, serverName);
-            const startScript = path.join(serverDir, 'start.sh');
-            if (!fs.existsSync(startScript)) return logToPanel(serverName, 'ERRO: Script start.sh não encontrado!');
+    socket.on('start-server', ({ serverName }) => {
+        if (runningServers[serverName]) return logToPanel(serverName, 'Servidor já está em execução.');
+        const serverDir = path.join(BASE_DIR, serverName);
+        const startScript = path.join(serverDir, 'start.sh');
+        if (!fs.existsSync(startScript)) return logToPanel(serverName, 'ERRO: Script start.sh não encontrado!');
 
-            logToPanel(serverName, `Iniciando servidor '${serverName}'...`);
-            const child = spawn('sh', [startScript], { cwd: serverDir, stdio: ['pipe', 'pipe', 'pipe'] });
-            runningServers[serverName] = { process: child, name: serverName };
-            emit('server-starting', { serverName });
+        logToPanel(serverName, `Iniciando servidor '${serverName}'...`);
+        const child = spawn('sh', [startScript], { cwd: serverDir, stdio: ['pipe', 'pipe', 'pipe'] });
+        runningServers[serverName] = { process: child, name: serverName };
+        emit('server-starting', { serverName });
 
-            child.stdout.on('data', data => emit('console-output', { serverName, output: data.toString() }));
-            child.stderr.on('data', data => emit('console-output', { serverName, output: `[ERRO] ${data.toString()}` }));
-            child.on('close', code => {
-                logToPanel(serverName, `Servidor parado com código ${code}.`);
-                delete runningServers[serverName];
-                emit('server-stopped', { serverName });
-            });
-        });
-
-        socket.on('stop-server', ({ serverName }) => {
-            const serverProc = runningServers[serverName];
-            if (!serverProc) return logToPanel(serverName, 'Servidor não está em execução.');
-            logToPanel(serverName, 'Enviando comando stop...');
-            serverProc.process.stdin.write('stop\n');
-            setTimeout(() => {
-                if (runningServers[serverName]) {
-                    logToPanel(serverName, 'Forçando parada (kill)...');
-                    serverProc.process.kill('SIGKILL');
-                }
-            }, 10000);
-        });
-
-        socket.on('send-command', ({ serverName, command }) => {
-            const serverProc = runningServers[serverName];
-            if (serverProc && command) serverProc.process.stdin.write(command + '\n');
-            else logToPanel(serverName, 'Comando não enviado: servidor parado ou comando vazio.');
-        });
-
-        socket.on('create-server', async ({ serverName, versionName, serverType }) => {
-            versionName = versionName.replace(/\s/g, '');
-            const log = (msg) => emit('creation-status', msg);
-            const serverDir = path.join(BASE_DIR, serverName);
-            try {
-                log(`Iniciando criação de '${serverName}' (${serverType} ${versionName})...\n`);
-                if (!serverName || !/^[a-zA-Z0-9_.-]+$/.test(serverName)) throw new Error('Nome de servidor inválido.');
-                if (getExistingServers().includes(serverName)) throw new Error(`Servidor '${serverName}' já existe.`);
-
-                await fsp.mkdir(serverDir); log('Diretório criado.\n');
-                const javaPackage = getJavaPackage(versionName);
-                await fsp.writeFile(path.join(serverDir, 'shell.nix'), `{ pkgs ? import <nixpkgs> {} }: pkgs.mkShell { buildInputs = [ ${javaPackage} pkgs.wget ]; }`);
-                log(`Java ${javaPackage} configurado.\n`);
-
-                if (fs.existsSync(path.join(BASE_DIR, 'playit-linux-amd64'))) {
-                  await fsp.copyFile(path.join(BASE_DIR, 'playit-linux-amd64'), path.join(serverDir, 'playit-linux-amd64'));
-                  await fsp.chmod(path.join(serverDir, 'playit-linux-amd64'), '755');
-                  log('Playit.gg copiado.\n');
-                }
-
-                const startSh = `#!/bin/sh\necho "--- Iniciando Playit.gg em segundo plano... (logs em playit.log)"\n./playit-linux-amd64 > playit.log 2>&1 &\nPLAYIT_PID=$!\ntrap 'echo "--- Parando Playit.gg..."; kill $PLAYIT_PID' EXIT\n\nsleep 5\n\necho "--- Iniciando servidor Minecraft..."\nnix-shell shell.nix --run "if [ -f run.sh ]; then sh run.sh; else java -Xms1G -Xmx4G -jar server.jar nogui; fi"\n`;
-                await fsp.writeFile(path.join(serverDir, 'start.sh'), startSh); await fsp.chmod(path.join(serverDir, 'start.sh'), '755');
-                log('Script start.sh criado.\n');
-                await fsp.writeFile(path.join(serverDir, 'eula.txt'), 'eula=true'); log('EULA aceito.\n');
-
-                if (serverType === 'forge') {
-                    log('Identificado servidor Forge. Baixando instalador...\n');
-                    const installerUrl = `https://maven.minecraftforge.net/net/minecraftforge/forge/${versionName}/forge-${versionName}-installer.jar`;
-                    log(`Baixando instalador de ${installerUrl}\n`);
-                    const installerPath = path.join(serverDir, 'forge-installer.jar');
-                    try {
-                        const response = await axios({ method: 'GET', url: installerUrl, responseType: 'stream' });
-                        const writer = fs.createWriteStream(installerPath);
-                        response.data.pipe(writer);
-                        await new Promise((resolve, reject) => { writer.on('finish', resolve); writer.on('error', reject); });
-                    } catch (error) {
-                        if (error.response && error.response.status === 404) {
-                            log('URL do instalador principal falhou. Tentando URL alternativa...\n');
-                            const alternativeUrl = `https://maven.minecraftforge.net/net/minecraftforge/forge/${versionName}/forge-${versionName}-universal.jar`;
-                            log(`Baixando instalador de ${alternativeUrl}\n`);
-                            const response = await axios({ method: 'GET', url: alternativeUrl, responseType: 'stream' });
-                            const writer = fs.createWriteStream(installerPath);
-                            response.data.pipe(writer);
-                            await new Promise((resolve, reject) => { writer.on('finish', resolve); writer.on('error', reject); });
-                        } else {
-                            throw error;
-                        }
-                    }
-                    log('Download do instalador concluído.\n');
-
-                    log('Executando o instalador do Forge... Isso pode levar alguns minutos.\n');
-                    await new Promise((resolve, reject) => {
-                        const installerProc = spawn('nix-shell', ['shell.nix', '--run', `java -jar ${path.basename(installerPath)} --installServer`], { cwd: serverDir });
-                        installerProc.stdout.on('data', (data) => log(`[INSTALADOR] ${data.toString()}`));
-                        installerProc.stderr.on('data', (data) => log(`[INSTALADOR ERRO] ${data.toString()}`));
-                        installerProc.on('close', (code) => {
-                            if (code === 0) {
-                                log('Instalador do Forge finalizado com sucesso.\n');
-                                resolve();
-                            } else {
-                                reject(new Error(`O instalador do Forge falhou com o código ${code}.`));
-                            }
-                        });
-                    });
-                } else {
-                    let downloadUrl;
-                    if (serverType === 'vanilla') {
-                        const r = await axios.get('https://launchermeta.mojang.com/mc/game/version_manifest.json');
-                        const v_url = r.data.versions.find(v => v.id === versionName)?.url;
-                        if (!v_url) throw new Error(`URL da versão ${versionName} não encontrada.`);
-                        const v_info = await axios.get(v_url);
-                        downloadUrl = v_info.data.downloads.server.url;
-                    } else if (serverType === 'paper') {
-                        const api = 'https://api.papermc.io/v2/projects/paper';
-                        const builds = await axios.get(`${api}/versions/${versionName}/builds`);
-                        const latest = builds.data.builds.pop().build;
-                        downloadUrl = `${api}/versions/${versionName}/builds/${latest}/downloads/paper-${versionName}-${latest}.jar`;
-                    } else if (serverType === 'purpur') {
-                        const api = 'https://api.purpurmc.org/v2/purpur';
-                        const builds = await axios.get(`${api}/${versionName}`);
-                        const latest = builds.data.builds.latest;
-                        downloadUrl = `${api}/${versionName}/${latest}/download`;
-                    } else {
-                        throw new Error(`A criação de servidores do tipo '${serverType}' não é suportada automaticamente.`);
-                    }
-
-                    log(`Baixando ${serverType} JAR de ${downloadUrl}\n`);
-                    const response = await axios({ method: 'GET', url: downloadUrl, responseType: 'stream' });
-                    const writer = fs.createWriteStream(path.join(serverDir, 'server.jar'));
-                    response.data.pipe(writer);
-                    await new Promise((resolve, reject) => { writer.on('finish', resolve); writer.on('error', reject); });
-                    log('Download do server.jar concluído!\n');
-                }
-                
-                log(`*** Servidor '${serverName}' criado com sucesso! ***\n`);
-                emit('existing-servers', { servers: getExistingServers(), running: Object.keys(runningServers) });
-            } catch (error) {
-                log(`ERRO FATAL: ${error.message}\n`);
-                log('Deletando diretório do servidor para limpeza...\n');
-                if (fs.existsSync(serverDir)) await rimraf(serverDir);
-                emit('existing-servers', { servers: getExistingServers(), running: Object.keys(runningServers) });
-            }
+        child.stdout.on('data', data => emit('console-output', { serverName, output: data.toString() }));
+        child.stderr.on('data', data => emit('console-output', { serverName, output: `[ERRO] ${data.toString()}` }));
+        child.on('close', code => {
+            logToPanel(serverName, `Servidor parado com código ${code}.`);
+            delete runningServers[serverName];
+            emit('server-stopped', { serverName });
         });
     });
 
-    app.all('*', (req, res) => handle(req, res));
-    server.listen(PORT, (err) => { if (err) throw err; console.log(`> Painel pronto em http://localhost:${PORT}`); });
+    socket.on('stop-server', ({ serverName }) => {
+        const serverProc = runningServers[serverName];
+        if (!serverProc) return logToPanel(serverName, 'Servidor não está em execução.');
+        logToPanel(serverName, 'Enviando comando stop...');
+        serverProc.process.stdin.write('stop\n');
+        setTimeout(() => {
+            if (runningServers[serverName]) {
+                logToPanel(serverName, 'Forçando parada (kill)...');
+                serverProc.process.kill('SIGKILL');
+            }
+        }, 10000);
+    });
+
+    socket.on('send-command', ({ serverName, command }) => {
+        const serverProc = runningServers[serverName];
+        if (serverProc && command) serverProc.process.stdin.write(command + '\n');
+        else logToPanel(serverName, 'Comando não enviado: servidor parado ou comando vazio.');
+    });
+
+    socket.on('create-server', async ({ serverName, versionName, serverType }) => {
+        versionName = versionName.replace(/\s/g, '');
+        const log = (msg) => emit('creation-status', msg);
+        const serverDir = path.join(BASE_DIR, serverName);
+        try {
+            log(`Iniciando criação de '${serverName}' (${serverType} ${versionName})...\n`);
+            if (!serverName || !/^[a-zA-Z0-9_.-]+$/.test(serverName)) throw new Error('Nome de servidor inválido.');
+            if (getExistingServers().includes(serverName)) throw new Error(`Servidor '${serverName}' já existe.`);
+
+            await fsp.mkdir(serverDir); log('Diretório criado.\n');
+            const javaPackage = getJavaPackage(versionName);
+            await fsp.writeFile(path.join(serverDir, 'shell.nix'), `{ pkgs ? import <nixpkgs> {} }: pkgs.mkShell { buildInputs = [ ${javaPackage} pkgs.wget ]; }`);
+            log(`Java ${javaPackage} configurado.\n`);
+
+            if (fs.existsSync(path.join(BASE_DIR, 'playit-linux-amd64'))) {
+              await fsp.copyFile(path.join(BASE_DIR, 'playit-linux-amd64'), path.join(serverDir, 'playit-linux-amd64'));
+              await fsp.chmod(path.join(serverDir, 'playit-linux-amd64'), '755');
+              log('Playit.gg copiado.\n');
+            }
+
+            const startSh = `#!/bin/sh\necho "--- Iniciando Playit.gg em segundo plano... (logs em playit.log)"\n./playit-linux-amd64 > playit.log 2>&1 &\nPLAYIT_PID=$!\ntrap 'echo "--- Parando Playit.gg..."; kill $PLAYIT_PID' EXIT\n\nsleep 5\n\necho "--- Iniciando servidor Minecraft..."\nnix-shell shell.nix --run "if [ -f run.sh ]; then sh run.sh; else java -Xms1G -Xmx4G -jar server.jar nogui; fi"\n`;
+            await fsp.writeFile(path.join(serverDir, 'start.sh'), startSh); await fsp.chmod(path.join(serverDir, 'start.sh'), '755');
+            log('Script start.sh criado.\n');
+            await fsp.writeFile(path.join(serverDir, 'eula.txt'), 'eula=true'); log('EULA aceito.\n');
+
+            if (serverType === 'forge') {
+                log('Identificado servidor Forge. Baixando instalador...\n');
+                const installerUrl = `https://maven.minecraftforge.net/net/minecraftforge/forge/${versionName}/forge-${versionName}-installer.jar`;
+                log(`Baixando instalador de ${installerUrl}\n`);
+                const installerPath = path.join(serverDir, 'forge-installer.jar');
+                try {
+                    const response = await axios({ method: 'GET', url: installerUrl, responseType: 'stream' });
+                    const writer = fs.createWriteStream(installerPath);
+                    response.data.pipe(writer);
+                    await new Promise((resolve, reject) => { writer.on('finish', resolve); writer.on('error', reject); });
+                } catch (error) {
+                    if (error.response && error.response.status === 404) {
+                        log('URL do instalador principal falhou. Tentando URL alternativa...\n');
+                        const alternativeUrl = `https://maven.minecraftforge.net/net/minecraftforge/forge/${versionName}/forge-${versionName}-universal.jar`;
+                        log(`Baixando instalador de ${alternativeUrl}\n`);
+                        const response = await axios({ method: 'GET', url: alternativeUrl, responseType: 'stream' });
+                        const writer = fs.createWriteStream(installerPath);
+                        response.data.pipe(writer);
+                        await new Promise((resolve, reject) => { writer.on('finish', resolve); writer.on('error', reject); });
+                    } else {
+                        throw error;
+                    }
+                }
+                log('Download do instalador concluído.\n');
+
+                log('Executando o instalador do Forge... Isso pode levar alguns minutos.\n');
+                await new Promise((resolve, reject) => {
+                    const installerProc = spawn('nix-shell', ['shell.nix', '--run', `java -jar ${path.basename(installerPath)} --installServer`], { cwd: serverDir });
+                    installerProc.stdout.on('data', (data) => log(`[INSTALADOR] ${data.toString()}`));
+                    installerProc.stderr.on('data', (data) => log(`[INSTALADOR ERRO] ${data.toString()}`));
+                    installerProc.on('close', (code) => {
+                        if (code === 0) {
+                            log('Instalador do Forge finalizado com sucesso.\n');
+                            resolve();
+                        } else {
+                            reject(new Error(`O instalador do Forge falhou com o código ${code}.`));
+                        }
+                    });
+                });
+            } else if (serverType === 'spigot') {
+                log('Identificado servidor Spigot. Baixando BuildTools...\n');
+                const buildToolsUrl = 'https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar';
+                const buildToolsPath = path.join(serverDir, 'BuildTools.jar');
+                log(`Baixando BuildTools de ${buildToolsUrl}\n`);
+                const response = await axios({ method: 'GET', url: buildToolsUrl, responseType: 'stream' });
+                const writer = fs.createWriteStream(buildToolsPath);
+                response.data.pipe(writer);
+                await new Promise((resolve, reject) => { writer.on('finish', resolve); writer.on('error', reject); });
+                log('Download do BuildTools.jar concluído.\n');
+                log(`Executando o BuildTools para a versão ${versionName}... Isso pode levar vários minutos.\n`);
+                await new Promise((resolve, reject) => {
+                    const buildToolsProc = spawn('nix-shell', ['shell.nix', '--run', `java -jar BuildTools.jar --rev ${versionName}`], { cwd: serverDir });
+                    buildToolsProc.stdout.on('data', (data) => log(`[BuildTools] ${data.toString()}`));
+                    buildToolsProc.stderr.on('data', (data) => log(`[BuildTools ERRO] ${data.toString()}`));
+                    buildToolsProc.on('close', (code) => {
+                        if (code !== 0) return reject(new Error(`BuildTools falhou com o código ${code}.`));
+                        log('BuildTools finalizado com sucesso.\n');
+                        const spigotJarName = `spigot-${versionName}.jar`;
+                        const spigotJarPath = path.join(serverDir, spigotJarName);
+                        if (fs.existsSync(spigotJarPath)) {
+                            fs.renameSync(spigotJarPath, path.join(serverDir, 'server.jar'));
+                            log(`Renomeado ${spigotJarName} para server.jar.\n`);
+                            resolve();
+                        } else {
+                            reject(new Error(`Arquivo ${spigotJarName} não encontrado após a execução do BuildTools.`));
+                        }
+                    });
+                });
+            } else {
+                let downloadUrl;
+                if (serverType === 'vanilla') {
+                    const r = await axios.get('https://launchermeta.mojang.com/mc/game/version_manifest.json');
+                    const v_url = r.data.versions.find(v => v.id === versionName)?.url;
+                    if (!v_url) throw new Error(`URL da versão ${versionName} não encontrada.`);
+                    const v_info = await axios.get(v_url);
+                    downloadUrl = v_info.data.downloads.server.url;
+                } else if (serverType === 'paper') {
+                    const api = 'https://api.papermc.io/v2/projects/paper';
+                    const builds = await axios.get(`${api}/versions/${versionName}/builds`);
+                    const latest = builds.data.builds.pop().build;
+                    downloadUrl = `${api}/versions/${versionName}/builds/${latest}/downloads/paper-${versionName}-${latest}.jar`;
+                } else if (serverType === 'purpur') {
+                    const api = 'https://api.purpurmc.org/v2/purpur';
+                    const builds = await axios.get(`${api}/${versionName}`);
+                    const latest = builds.data.builds.latest;
+                    downloadUrl = `${api}/${versionName}/${latest}/download`;
+                } else {
+                    throw new Error(`A criação de servidores do tipo '${serverType}' não é suportada automaticamente.`);
+                }
+
+                log(`Baixando ${serverType} JAR de ${downloadUrl}\n`);
+                const response = await axios({ method: 'GET', url: downloadUrl, responseType: 'stream' });
+                const writer = fs.createWriteStream(path.join(serverDir, 'server.jar'));
+                response.data.pipe(writer);
+                await new Promise((resolve, reject) => { writer.on('finish', resolve); writer.on('error', reject); });
+                log('Download do server.jar concluído!\n');
+            }
+            
+            log(`*** Servidor '${serverName}' criado com sucesso! ***\n`);
+            emit('existing-servers', { servers: getExistingServers(), running: Object.keys(runningServers) });
+        } catch (error) {
+            log(`ERRO FATAL: ${error.message}\n`);
+            log('Deletando diretório do servidor para limpeza...\n');
+            if (fs.existsSync(serverDir)) await rimraf(serverDir);
+            emit('existing-servers', { servers: getExistingServers(), running: Object.keys(runningServers) });
+        }
+    });
+});
+
+app.all('*', (req, res) => handle(req, res));
+server.listen(PORT, (err) => { if (err) throw err; console.log(`> Painel pronto em http://localhost:${PORT}`); });
 }
 
 main().catch(err => { console.error('Erro fatal ao inicializar:', err); process.exit(1); });
