@@ -1,272 +1,425 @@
 const express = require('express');
 const http = require('http');
-const socketIo = require('socket.io');
-const next = require('next');
+const { Server } = require('socket.io');
+const { exec, spawn } = require('child_process');
+const fs = require('fs-extra');
 const path = require('path');
-const fs = require('fs');
-const fsp = require('fs').promises;
 const axios = require('axios');
-const { rimraf } = require('rimraf');
-const { spawn } = require('child_process');
+const xml2js = require('xml2js');
+const next = require('next');
 
 const dev = process.env.NODE_ENV !== 'production';
-const nextApp = next({ dev, dir: __dirname });
+const nextApp = next({ dev });
 const handle = nextApp.getRequestHandler();
 
-const PORT = process.env.PORT || 3000;
-const BASE_DIR = __dirname;
-const runningServers = {};
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server, { cors: { origin: '*' } });
 
-const getJavaPackage = (minecraftVersion) => {
-    if (!minecraftVersion) return 'pkgs.jdk17';
-    const parts = minecraftVersion.split('.').map(Number);
-    if (parts.length < 2) return 'pkgs.jdk17';
-    const major = parts[1];
-    if (major > 20 || (major === 20 && (parts[2] || 0) >= 5)) return 'pkgs.jdk21';
-    if (major >= 17) return 'pkgs.jdk17';
-    return 'pkgs.jdk8';
-};
+const SERVERS_DIR = path.join(__dirname, 'servers');
+const PID_DIR = path.join(__dirname, 'server-pids');
+fs.ensureDirSync(SERVERS_DIR);
+fs.ensureDirSync(PID_DIR);
 
-const getExistingServers = () => {
-    const ignored = new Set(['.next', 'node_modules', 'public', 'src', '.git', 'app', 'logs', 'temp_uploads']);
+const runningServers = {}; // { serverName: { process: ChildProcess, type: 'java' | 'nix' } }
+
+// --- Funções de busca de versão (sem alterações) ---
+const getPaperVersions = async () => {
     try {
-        return fs.readdirSync(BASE_DIR, { withFileTypes: true })
-            .filter(e => e.isDirectory() && !e.name.startsWith('.') && !ignored.has(e.name))
-            .map(e => e.name);
-    } catch { return []; }
+        const { data } = await axios.get('https://api.papermc.io/v2/projects/paper');
+        return data.versions.reverse();
+    } catch (error) {
+        console.error('Error fetching Paper versions:', error);
+        return [];
+    }
 };
 
-const compareVersions = (a, b) => {
-    const partsA = a.split(/[.-]/).map(part => parseInt(part, 10) || 0);
-    const partsB = b.split(/[.-]/).map(part => parseInt(part, 10) || 0);
-    const len = Math.max(partsA.length, partsB.length);
-    for (let i = 0; i < len; i++) {
-        const partA = partsA[i] || 0;
-        const partB = partsB[i] || 0;
-        if (partA !== partB) {
-            return partB - partA;
+const getPurpurVersions = async () => {
+    try {
+        const { data } = await axios.get('https://api.purpurmc.org/v2/purpur');
+        return data.versions.reverse();
+    } catch (error) {
+        console.error('Error fetching Purpur versions:', error);
+        return [];
+    }
+};
+
+const getFabricVersions = async () => {
+    try {
+        const { data } = await axios.get('https://meta.fabricmc.net/v2/versions/game');
+        return data.map(v => v.version).filter(v => v.release_target !== null);
+    } catch (error) {
+        console.error('Error fetching Fabric versions:', error);
+        return [];
+    }
+};
+
+const getVanillaVersions = async () => {
+    try {
+        const { data } = await axios.get('https://launchermeta.mojang.com/mc/game/version_manifest.json');
+        return data.versions.filter(v => v.type === 'release').map(v => v.id);
+    } catch (error) {
+        console.error('Error fetching Vanilla versions:', error);
+        return [];
+    }
+};
+
+const getForgeVersions = async () => {
+    try {
+        const response = await axios.get('https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json');
+        const versions = Object.keys(response.data.promos)
+            .map(key => key.replace('-latest', '').replace('-recommended', ''))
+            .filter(key => /^\d+\.\d+(\.\d+)?$/.test(key));
+        const uniqueVersions = [...new Set(versions)];
+        return uniqueVersions.sort((a, b) => {
+            const partsA = a.split('.').map(Number);
+            const partsB = b.split('.').map(Number);
+            for (let i = 0; i < Math.max(partsA.length, partsB.length); i++) {
+                const valA = partsA[i] || 0;
+                const valB = partsB[i] || 0;
+                if (valA !== valB) return valB - valA;
+            }
+            return 0;
+        });
+    } catch (error) {
+        console.error('Error fetching Forge versions:', error);
+        return [];
+    }
+};
+
+const getNeoForgeVersions = async () => {
+    try {
+        const { data } = await axios.get('https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml');
+        const parser = new xml2js.Parser();
+        const result = await parser.parseStringPromise(data);
+        const versions = result.metadata.versioning[0].versions[0].version;
+        const mcVersions = [...new Set(versions.map(v => '1.' + v.split('.')[0] + '.' + v.split('.')[1]))];
+        return mcVersions.sort((a, b) => {
+             const partsA = a.split('.').map(Number);
+            const partsB = b.split('.').map(Number);
+            for (let i = 0; i < Math.max(partsA.length, partsB.length); i++) {
+                const valA = partsA[i] || 0;
+                const valB = partsB[i] || 0;
+                if (valA !== valB) return valB - valA;
+            }
+            return 0;
+        });
+    } catch (error) {
+        console.error('Error fetching NeoForge versions:', error);
+        return [];
+    }
+};
+
+const getSpigotVersions = async () => {
+    try {
+        const { data } = await axios.get('https://hub.spigotmc.org/versions/');
+        const versionRegex = /href="(\d+\.\d+(\.\d+)?)\.json"/g;
+        const versions = [];
+        let match;
+        while ((match = versionRegex.exec(data)) !== null) {
+            versions.push(match[1]);
+        }
+        return versions.sort((a, b) => {
+            const partsA = a.split('.').map(Number);
+            const partsB = b.split('.').map(Number);
+            for (let i = 0; i < Math.max(partsA.length, partsB.length); i++) {
+                const valA = partsA[i] || 0;
+                const valB = partsB[i] || 0;
+                if (valA !== valB) return valB - valA;
+            }
+            return 0;
+        });
+    } catch (error) {
+        console.error('Error fetching or parsing Spigot versions:', error);
+        return [];
+    }
+};
+
+const versionCache = {};
+const CACHE_TTL = 1000 * 60 * 60; // 1 hour
+
+const versionGetters = {
+    'paper': getPaperVersions,
+    'purpur': getPurpurVersions,
+    'fabric': getFabricVersions,
+    'vanilla': getVanillaVersions,
+    'forge': getForgeVersions,
+    'neoforge': getNeoForgeVersions,
+    'spigot': getSpigotVersions,
+};
+
+
+nextApp.prepare().then(() => {
+    async function checkRunningServers() {
+        try {
+            const serverFolders = await fs.readdir(SERVERS_DIR);
+            for (const serverName of serverFolders) {
+                const pidPath = path.join(PID_DIR, serverName + '.pid');
+                if (await fs.pathExists(pidPath)) {
+                    const pid = parseInt(await fs.readFile(pidPath, 'utf8'), 10);
+                    try {
+                        process.kill(pid, 0);
+                        console.log('Server ' + serverName + ' (PID: ' + pid + ') is running.');
+                        runningServers[serverName] = { process: null, pid: pid, type: 'unknown' };
+                    } catch (e) {
+                        console.log('PID file for ' + serverName + ' found, but process is not running. Cleaning up.');
+                        await fs.remove(pidPath);
+                    }
+                }
+            }
+        } catch (error) {
+            if (error.code !== 'ENOENT') {
+                console.error("Error checking running servers:", error);
+            }
         }
     }
-    return 0;
-};
 
-async function main() {
-    await nextApp.prepare();
-    const app = express();
-    const server = http.createServer(app);
-    const io = socketIo(server, { cors: { origin: '*' } });
-
-    app.delete('/api/servers/:serverName', async (req, res) => {
-        const { serverName } = req.params;
-        if (runningServers[serverName]) return res.status(400).json({ message: 'Pare o servidor antes de deletar.' });
-        const serverDir = path.join(BASE_DIR, serverName);
-        if (!getExistingServers().includes(serverName)) return res.status(404).json({ message: 'Servidor não encontrado.' });
-        try {
-            await rimraf(serverDir);
-            io.emit('existing-servers', { servers: getExistingServers(), running: Object.keys(runningServers) });
-            res.status(200).json({ message: `Servidor '${serverName}' deletado.` });
-        } catch (error) { res.status(500).json({ message: error.message }); }
-    });
+    checkRunningServers();
 
     io.on('connection', (socket) => {
-        const emit = (ev, data) => socket.emit(ev, data);
-        const logToPanel = (serverName, message) => emit('console-output', { serverName, output: `[PAINEL] ${message}\n` });
+        console.log('Painel conectado via Socket.IO');
 
-        socket.on('get-initial-data', () => emit('existing-servers', { servers: getExistingServers(), running: Object.keys(runningServers) }));
+        const emitExistingServers = async () => {
+            try {
+                const servers = await fs.readdir(SERVERS_DIR);
+                const runningServerNames = Object.keys(runningServers);
+                socket.emit('existing-servers', { servers, running: runningServerNames });
+            } catch (error) {
+                console.error('Error reading server directory:', error);
+                socket.emit('existing-servers', { servers: [], running: [] });
+            }
+        };
+
+        socket.on('get-initial-data', emitExistingServers);
 
         socket.on('get-versions-for-type', async (type) => {
-            try {
-                let versions = [];
-                if (type === 'vanilla') {
-                    const r = await axios.get('https://launchermeta.mojang.com/mc/game/version_manifest.json');
-                    versions = r.data.versions.filter(v => v.type === 'release').map(v => v.id);
-                } else if (type === 'paper') {
-                    const r = await axios.get('https://api.papermc.io/v2/projects/paper');
-                    versions = r.data.versions.reverse();
-                } else if (type === 'purpur') {
-                    const r = await axios.get('https://api.purpurmc.org/v2/purpur');
-                    versions = r.data.versions.reverse();
-                } else if (type === 'fabric') {
-                    const r = await axios.get('https://meta.fabricmc.net/v2/versions/game');
-                    versions = r.data.filter(v => v.stable === true).map(v => v.version);
-                } else if (type === 'forge') {
-                    try {
-                        const r = await axios.get('https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml');
-                        const versionRegex = /<version>(.*?)<\/version>/g;
-                        versions = [...r.data.matchAll(versionRegex)]
-                            .map(m => m[1])
-                            .filter(v => /^\d+\.\d+/.test(v) && !v.includes('prerelease'))
-                            .sort(compareVersions);
-                    } catch (err) {
-                        console.error('Error fetching forge versions, falling back to local file:', err.message);
-                        try {
-                            const data = fs.readFileSync(path.join(BASE_DIR, 'versoes_forge_disponiveis.txt'), 'utf8');
-                            versions = data.split('\n').map(v => v.trim()).filter(Boolean).sort(compareVersions);
-                        } catch (readErr) {
-                            console.error('Error reading versoes_forge_disponiveis.txt:', readErr.message);
-                            versions = [];
-                        }
-                    }
-                } else if (type === 'neoforge') {
-                     const r = await axios.get('https://maven.neoforged.net/net/neoforged/neoforge/maven-metadata.xml');
-                     const versionRegex = /<version>(.*?)<\/version>/g;
-                     versions = [...r.data.matchAll(versionRegex)].map(m => m[1]).reverse();
-                } else if (type === 'spigot') {
-                    versions = [];
-                }
-                emit('version-list', { type, versions });
-            } catch (e) {
-                console.error(`Falha ao buscar versões para ${type}:`, e.message);
-                emit('version-list', { type, versions: [], error: 'Falha ao buscar versões' });
+            const now = Date.now();
+            if (versionCache[type] && (now - versionCache[type].timestamp < CACHE_TTL)) {
+                return socket.emit('version-list', { type, versions: versionCache[type].versions });
             }
-        });
 
-        socket.on('start-server', ({ serverName }) => {
-            if (runningServers[serverName]) return logToPanel(serverName, 'Servidor já está em execução.');
-            const serverDir = path.join(BASE_DIR, serverName);
-            const startScript = path.join(serverDir, 'start.sh');
-            if (!fs.existsSync(startScript)) return logToPanel(serverName, 'ERRO: Script start.sh não encontrado!');
-
-            logToPanel(serverName, `Iniciando servidor '${serverName}'...`);
-            const child = spawn('sh', [startScript], { cwd: serverDir, stdio: ['pipe', 'pipe', 'pipe'] });
-            runningServers[serverName] = { process: child, name: serverName };
-            emit('server-starting', { serverName });
-
-            child.stdout.on('data', data => emit('console-output', { serverName, output: data.toString() }));
-            child.stderr.on('data', data => emit('console-output', { serverName, output: `[ERRO] ${data.toString()}` }));
-            child.on('close', code => {
-                logToPanel(serverName, `Servidor parado com código ${code}.`);
-                delete runningServers[serverName];
-                emit('server-stopped', { serverName });
-            });
-        });
-
-        socket.on('stop-server', ({ serverName }) => {
-            const serverProc = runningServers[serverName];
-            if (!serverProc) return logToPanel(serverName, 'Servidor não está em execução.');
-            logToPanel(serverName, 'Enviando comando stop...');
-            serverProc.process.stdin.write('stop\n');
-            setTimeout(() => {
-                if (runningServers[serverName]) {
-                    logToPanel(serverName, 'Forçando parada (kill)...');
-                    serverProc.process.kill('SIGKILL');
+            const getter = versionGetters[type];
+            if (getter) {
+                try {
+                    const versions = await getter();
+                    versionCache[type] = { versions, timestamp: now };
+                    socket.emit('version-list', { type, versions });
+                } catch (error) {
+                    console.error('Error getting versions for ' + type + ':', error);
+                    socket.emit('version-list', { type, versions: [] });
                 }
-            }, 10000);
-        });
-
-        socket.on('send-command', ({ serverName, command }) => {
-            const serverProc = runningServers[serverName];
-            if (serverProc && command) serverProc.process.stdin.write(command + '\n');
-            else logToPanel(serverName, 'Comando não enviado: servidor parado ou comando vazio.');
+            } else {
+                console.warn('No version getter for type: ' + type);
+                socket.emit('version-list', { type, versions: [] });
+            }
         });
 
         socket.on('create-server', async ({ serverName, versionName, serverType }) => {
-            versionName = versionName.replace(/\s/g, '');
-            const log = (msg) => emit('creation-status', msg);
-            const serverDir = path.join(BASE_DIR, serverName);
+            const serverDir = path.join(SERVERS_DIR, serverName);
+            console.log('[' + serverName + '] Starting creation: Type=' + serverType + ', Version=' + versionName);
+            socket.emit('creation-status', 'Iniciando criação do servidor \'' + serverName + '\'...\n');
+
             try {
-                log(`Iniciando criação de '${serverName}' (${serverType} ${versionName})...\n`);
-                if (!serverName || !/^[a-zA-Z0-9_.-]+$/.test(serverName)) throw new Error('Nome de servidor inválido.');
-                if (getExistingServers().includes(serverName)) throw new Error(`Servidor '${serverName}' já existe.`);
+                await fs.ensureDir(serverDir);
+                let downloadUrl = '';
+                let serverJarName = 'server.jar';
 
-                await fsp.mkdir(serverDir); log('Diretório criado.\n');
-                const javaPackage = getJavaPackage(versionName);
-                await fsp.writeFile(path.join(serverDir, 'shell.nix'), `{ pkgs ? import <nixpkgs> {} }: pkgs.mkShell { buildInputs = [ ${javaPackage} pkgs.wget ]; }`);
-                log(`Java ${javaPackage} configurado.\n`);
+                if (serverType === 'paper') {
+                    const buildResponse = await axios.get('https://api.papermc.io/v2/projects/paper/versions/' + versionName + '/builds');
+                    const latestBuild = buildResponse.data.builds.pop();
+                    downloadUrl = 'https://api.papermc.io/v2/projects/paper/versions/' + versionName + '/builds/' + latestBuild.build + '/downloads/' + latestBuild.downloads.application.name;
+                    serverJarName = 'paper-' + versionName + '-' + latestBuild.build + '.jar';
+                } else if (serverType === 'purpur') {
+                    downloadUrl = 'https://api.purpurmc.org/v2/purpur/' + versionName + '/latest/download';
+                    serverJarName = 'purpur-' + versionName + '-latest.jar';
+                } else if (serverType === 'vanilla') {
+                    const manifest = await axios.get('https://launchermeta.mojang.com/mc/game/version_manifest.json');
+                    const versionInfoUrl = manifest.data.versions.find(v => v.id === versionName).url;
+                    const versionInfo = await axios.get(versionInfoUrl);
+                    downloadUrl = versionInfo.data.downloads.server.url;
+                    serverJarName = 'vanilla-' + versionName + '.jar';
+                } else if (serverType === 'fabric') {
+                    const loaderVersions = await axios.get('https://meta.fabricmc.net/v2/versions/loader');
+                    const latestLoader = loaderVersions.data[0].version;
+                    downloadUrl = 'https://meta.fabricmc.net/v2/versions/loader/' + versionName + '/' + latestLoader + '/0.11.2/server/jar';
+                    serverJarName = 'fabric-server-launch.jar';
+                } else if (serverType === 'spigot') {
+                    socket.emit('creation-status', 'Spigot requer compilação. Isso pode demorar vários minutos...\n');
+                    const buildToolsUrl = 'https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar';
+                    const buildToolsJar = path.join(serverDir, 'BuildTools.jar');
 
-                if (fs.existsSync(path.join(BASE_DIR, 'playit-linux-amd64'))) {
-                  await fsp.copyFile(path.join(BASE_DIR, 'playit-linux-amd64'), path.join(serverDir, 'playit-linux-amd64'));
-                  await fsp.chmod(path.join(serverDir, 'playit-linux-amd64'), '755');
-                  log('Playit.gg copiado.\n');
-                }
-
-                const startSh = `#!/bin/sh\necho "--- Iniciando Playit.gg em segundo plano... (logs em playit.log)"\n./playit-linux-amd64 > playit.log 2>&1 &\nPLAYIT_PID=$!\ntrap 'echo "--- Parando Playit.gg..."; kill $PLAYIT_PID' EXIT\n\nsleep 5\n\necho "--- Iniciando servidor Minecraft..."\nnix-shell shell.nix --run "if [ -f run.sh ]; then sh run.sh; else java -Xms1G -Xmx4G -jar server.jar nogui; fi"\n`;
-                await fsp.writeFile(path.join(serverDir, 'start.sh'), startSh); await fsp.chmod(path.join(serverDir, 'start.sh'), '755');
-                log('Script start.sh criado.\n');
-                await fsp.writeFile(path.join(serverDir, 'eula.txt'), 'eula=true'); log('EULA aceito.\n');
-
-                if (serverType === 'forge') {
-                    log('Identificado servidor Forge. Baixando instalador...\n');
-                    const installerUrl = `https://maven.minecraftforge.net/net/minecraftforge/forge/${versionName}/forge-${versionName}-installer.jar`;
-                    log(`Baixando instalador de ${installerUrl}\n`);
-                    const installerPath = path.join(serverDir, 'forge-installer.jar');
-                    try {
-                        const response = await axios({ method: 'GET', url: installerUrl, responseType: 'stream' });
-                        const writer = fs.createWriteStream(installerPath);
-                        response.data.pipe(writer);
-                        await new Promise((resolve, reject) => { writer.on('finish', resolve); writer.on('error', reject); });
-                    } catch (error) {
-                        if (error.response && error.response.status === 404) {
-                            log('URL do instalador principal falhou. Tentando URL alternativa...\n');
-                            const alternativeUrl = `https://maven.minecraftforge.net/net/minecraftforge/forge/${versionName}/forge-${versionName}-universal.jar`;
-                            log(`Baixando instalador de ${alternativeUrl}\n`);
-                            const response = await axios({ method: 'GET', url: alternativeUrl, responseType: 'stream' });
-                            const writer = fs.createWriteStream(installerPath);
-                            response.data.pipe(writer);
-                            await new Promise((resolve, reject) => { writer.on('finish', resolve); writer.on('error', reject); });
-                        } else {
-                            throw error;
-                        }
-                    }
-                    log('Download do instalador concluído.\n');
-
-                    log('Executando o instalador do Forge... Isso pode levar alguns minutos.\n');
+                    await downloadFile(buildToolsUrl, buildToolsJar, (progress) => {
+                        socket.emit('creation-status', 'Baixando BuildTools: ' + progress + '%\n');
+                    });
+                    
+                    socket.emit('creation-status', 'Compilando Spigot.jar. Isso levará um tempo...\n');
+                    
                     await new Promise((resolve, reject) => {
-                        const installerProc = spawn('nix-shell', ['shell.nix', '--run', `java -jar ${path.basename(installerPath)} --installServer`], { cwd: serverDir });
-                        installerProc.stdout.on('data', (data) => log(`[INSTALADOR] ${data.toString()}`));
-                        installerProc.stderr.on('data', (data) => log(`[INSTALADOR ERRO] ${data.toString()}`));
-                        installerProc.on('close', (code) => {
-                            if (code === 0) {
-                                log('Instalador do Forge finalizado com sucesso.\n');
-                                resolve();
-                            } else {
-                                reject(new Error(`O instalador do Forge falhou com o código ${code}.`));
-                            }
+                        const build = spawn('java', ['-jar', 'BuildTools.jar', '--rev', versionName], { cwd: serverDir });
+
+                        build.stdout.on('data', (data) => socket.emit('creation-status', data.toString()));
+                        build.stderr.on('data', (data) => socket.emit('creation-status', 'ERRO: ' + data.toString()));
+                        build.on('close', (code) => {
+                            if (code !== 0) return reject(new Error('BuildTools falhou com código ' + code));
+                            const files = fs.readdirSync(serverDir);
+                            const spigotJar = files.find(f => f.startsWith('spigot-') && f.endsWith('.jar'));
+                            if (!spigotJar) return reject(new Error('Falha ao encontrar o Spigot jar compilado.'));
+                            
+                            fs.renameSync(path.join(serverDir, spigotJar), path.join(serverDir, 'server.jar'));
+                            serverJarName = 'server.jar';
+                            
+                            fs.unlinkSync(buildToolsJar);
+                            
+                            resolve();
                         });
                     });
-                } else {
-                    let downloadUrl;
-                    if (serverType === 'vanilla') {
-                        const r = await axios.get('https://launchermeta.mojang.com/mc/game/version_manifest.json');
-                        const v_url = r.data.versions.find(v => v.id === versionName)?.url;
-                        if (!v_url) throw new Error(`URL da versão ${versionName} não encontrada.`);
-                        const v_info = await axios.get(v_url);
-                        downloadUrl = v_info.data.downloads.server.url;
-                    } else if (serverType === 'paper') {
-                        const api = 'https://api.papermc.io/v2/projects/paper';
-                        const builds = await axios.get(`${api}/versions/${versionName}/builds`);
-                        const latest = builds.data.builds.pop().build;
-                        downloadUrl = `${api}/versions/${versionName}/builds/${latest}/downloads/paper-${versionName}-${latest}.jar`;
-                    } else if (serverType === 'purpur') {
-                        const api = 'https://api.purpurmc.org/v2/purpur';
-                        const builds = await axios.get(`${api}/${versionName}`);
-                        const latest = builds.data.builds.latest;
-                        downloadUrl = `${api}/${versionName}/${latest}/download`;
-                    } else {
-                        throw new Error(`A criação de servidores do tipo '${serverType}' não é suportada automaticamente.`);
-                    }
-
-                    log(`Baixando ${serverType} JAR de ${downloadUrl}\n`);
-                    const response = await axios({ method: 'GET', url: downloadUrl, responseType: 'stream' });
-                    const writer = fs.createWriteStream(path.join(serverDir, 'server.jar'));
-                    response.data.pipe(writer);
-                    await new Promise((resolve, reject) => { writer.on('finish', resolve); writer.on('error', reject); });
-                    log('Download do server.jar concluído!\n');
                 }
-                
-                log(`*** Servidor '${serverName}' criado com sucesso! ***\n`);
-                emit('existing-servers', { servers: getExistingServers(), running: Object.keys(runningServers) });
+
+                if (downloadUrl) {
+                    const serverJarPath = path.join(serverDir, serverJarName);
+                    socket.emit('creation-status', 'Baixando ' + serverJarName + '...\n');
+                    await downloadFile(downloadUrl, serverJarPath, (progress) => {
+                        socket.emit('creation-status', 'Progresso do download: ' + progress + '%\n');
+                    });
+                     if (serverType !== 'spigot') {
+                        await fs.symlink(serverJarName, path.join(serverDir, 'server.jar'));
+                     }
+                }
+
+                await fs.writeFile(path.join(serverDir, 'eula.txt'), 'eula=true');
+                socket.emit('creation-status', 'Criação do servidor \'' + serverName + '\' concluída com sucesso!\n');
+
             } catch (error) {
-                log(`ERRO FATAL: ${error.message}\n`);
-                log('Deletando diretório do servidor para limpeza...\n');
-                if (fs.existsSync(serverDir)) await rimraf(serverDir);
-                emit('existing-servers', { servers: getExistingServers(), running: Object.keys(runningServers) });
+                console.error('[' + serverName + '] Error creating server:', error);
+                socket.emit('creation-status', 'ERRO: ' + error.message + '\n');
+                await fs.remove(serverDir);
+            } finally {
+                emitExistingServers();
+            }
+        });
+
+        socket.on('start-server', async ({ serverName }) => {
+            if (runningServers[serverName]) {
+                return console.log('Server ' + serverName + ' is already running.');
+            }
+
+            const serverDir = path.join(SERVERS_DIR, serverName);
+            const startScriptPath = path.join(serverDir, 'start.sh');
+
+            if (!await fs.pathExists(startScriptPath)) {
+                const defaultScript = '#!/bin/bash\njava -Xms1G -Xmx2G -jar server.jar nogui';
+                await fs.writeFile(startScriptPath, defaultScript, { mode: 0o755 });
+            }
+            
+            await fs.chmod(startScriptPath, 0o755);
+
+            const serverProcess = spawn('/bin/bash', [startScriptPath], {
+                cwd: serverDir,
+                stdio: ['pipe', 'pipe', 'pipe']
+            });
+            
+            const pid = serverProcess.pid;
+            await fs.writeFile(path.join(PID_DIR, serverName + '.pid'), pid.toString());
+
+            runningServers[serverName] = { process: serverProcess, type: 'java' };
+            console.log('Server ' + serverName + ' started with PID: ' + pid);
+            io.emit('server-starting', { serverName });
+
+            serverProcess.stdout.on('data', (data) => {
+                io.emit('console-output', { serverName, output: data.toString() });
+            });
+
+            serverProcess.stderr.on('data', (data) => {
+                io.emit('console-output', { serverName, output: data.toString() });
+            });
+
+            serverProcess.on('close', (code) => {
+                console.log('Server ' + serverName + ' process exited with code ' + code);
+                delete runningServers[serverName];
+                fs.remove(path.join(PID_DIR, serverName + '.pid'));
+                io.emit('server-stopped', { serverName });
+            });
+        });
+
+        socket.on('stop-server', async ({ serverName }) => {
+            const server = runningServers[serverName];
+            if (server && server.process) {
+                if (server.type === 'java' || server.type === 'unknown') { 
+                     server.process.stdin.write('stop\n');
+                    setTimeout(() => {
+                        if (runningServers[serverName]) { 
+                            server.process.kill('SIGKILL');
+                            console.log('Forcefully killed server ' + serverName + '.');
+                        }
+                    }, 10000); 
+                } else {
+                     server.process.kill();
+                }
+            } else if (server && server.pid) { 
+                 try {
+                    process.kill(server.pid, 'SIGTERM');
+                     console.log('Sent SIGTERM to server ' + serverName + ' (PID: ' + server.pid + ')');
+                     setTimeout(() => {
+                         try {
+                             process.kill(server.pid, 0); 
+                             process.kill(server.pid, 'SIGKILL'); 
+                             console.log('Sent SIGKILL to server ' + serverName + ' (PID: ' + server.pid + ')');
+                         } catch (e) { /* Already stopped */ }
+                     }, 5000);
+                 } catch(e) {
+                     console.error('Failed to stop server ' + serverName + ' with PID ' + server.pid + ':', e.message);
+                     fs.remove(path.join(PID_DIR, serverName + '.pid'));
+                 }
+            }
+        });
+
+        socket.on('send-command', ({ serverName, command }) => {
+            const server = runningServers[serverName];
+            if (server && server.process && server.process.stdin) {
+                server.process.stdin.write(command + '\n');
+            } else {
+                console.log('Cannot send command to ' + serverName + ', it might not be fully running or attached.');
             }
         });
     });
 
-    app.all('*', (req, res) => handle(req, res));
-    server.listen(PORT, (err) => { if (err) throw err; console.log(`> Painel pronto em http://localhost:${PORT}`); });
-}
+    // Rota para o Next.js
+    app.all('*', (req, res) => {
+        return handle(req, res);
+    });
 
-main().catch(err => { console.error('Erro fatal ao inicializar:', err); process.exit(1); });
+    const PORT = process.env.PORT || 3001;
+    server.listen(PORT, () => {
+        console.log('Painel rodando na porta ' + PORT);
+    });
+
+}).catch(ex => {
+    console.error(ex.stack);
+    process.exit(1);
+});
+
+async function downloadFile(url, dest, onProgress) {
+    const { data, headers } = await axios({
+        url,
+        method: 'GET',
+        responseType: 'stream'
+    });
+    const totalLength = headers['content-length'];
+    const writer = fs.createWriteStream(dest);
+    let downloadedLength = 0;
+
+    data.on('data', (chunk) => {
+        downloadedLength += chunk.length;
+        if (totalLength && onProgress) {
+            const percentage = Math.floor((downloadedLength / totalLength) * 100);
+            onProgress(percentage);
+        }
+    });
+
+    data.pipe(writer);
+
+    return new Promise((resolve, reject) => {
+        writer.on('finish', resolve);
+        writer.on('error', reject);
+    });
+}
