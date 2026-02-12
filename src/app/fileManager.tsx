@@ -25,6 +25,7 @@ const FileManager: React.FC<FileManagerProps> = ({ serverId }) => {
   const [editingFile, setEditingFile] = useState<FileItem | null>(null);
   const [fileContent, setFileContent] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [modal, setModal] = useState<'create-folder' | 'rename' | 'delete' | null>(null);
   const [modalTarget, setModalTarget] = useState<FileItem | null>(null);
@@ -57,13 +58,37 @@ const FileManager: React.FC<FileManagerProps> = ({ serverId }) => {
   useEffect(() => { fetchFiles(); }, [fetchFiles]);
   useEffect(() => { if (serverId) setCurrentPath('.'); }, [serverId]);
 
-  const handleFileClick = (item: FileItem) => {
+  const handleFileClick = async (item: FileItem) => {
     if (item.isDirectory) {
       setCurrentPath(currentPath === '.' ? item.name : `${currentPath}/${item.name}`);
     } else {
-      setEditingFile(item);
-      setFileContent('Funcionalidade de edição ainda não implementada.');
+      setIsLoading(true);
+      try {
+        const filePath = currentPath === '.' ? item.name : `${currentPath}/${item.name}`;
+        const response = await fetch(`/api/files/${serverId}/${filePath}?content=true`);
+        if (!response.ok) { const data = await response.json(); throw new Error(data.message || 'Failed to fetch file content'); }
+        const content = await response.text();
+        setEditingFile(item);
+        setFileContent(content);
+      } catch (err: any) { handleError(`Erro ao ler o arquivo: ${err.message}`);
+      } finally { setIsLoading(false); }
     }
+  };
+
+  const handleSaveFile = async () => {
+    if (!serverId || !editingFile) return;
+    setIsSaving(true);
+    try {
+      const filePath = currentPath === '.' ? editingFile.name : `${currentPath}/${editingFile.name}`;
+      const response = await fetch('/api/save-file', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ serverId, filePath, content: fileContent }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || 'Erro ao salvar o arquivo.');
+      handleError('Arquivo salvo com sucesso!', 3000);
+    } catch (err: any) { handleError(`Falha ao salvar: ${err.message}`);
+    } finally { setIsSaving(false); }
   };
 
   const handleCreateFolder = async () => {
@@ -156,7 +181,19 @@ const FileManager: React.FC<FileManagerProps> = ({ serverId }) => {
   };
 
   if (editingFile) {
-    return (<div className="panel"><div className="panel-header"><h3>Visualizando: {editingFile.name}</h3><div className="quick"><button onClick={() => setEditingFile(null)} className="btn">Voltar</button></div></div>{error && <div className="error-chip">{error}</div>}<textarea className="editor-textarea" value={fileContent} readOnly/></div>);
+    return (
+        <div className="panel">
+            <div className="panel-header">
+                <h3>Editando: {editingFile.name}</h3>
+                <div className="quick">
+                    <button onClick={() => setEditingFile(null)} className="btn">Voltar</button>
+                    <button onClick={handleSaveFile} className="btn primary" disabled={isSaving}>{isSaving ? 'Salvando...' : 'Salvar'}</button>
+                </div>
+            </div>
+            {error && <div className="error-chip">{error}</div>}
+            {isLoading ? <div style={{textAlign: 'center', padding: '20px'}}>Carregando...</div> : <textarea className="editor-textarea" value={fileContent} onChange={e => setFileContent(e.target.value)} />}
+        </div>
+    );
   }
 
   return (
