@@ -1,66 +1,75 @@
-import { NextRequest, NextResponse } from 'next/server';
-import fs from 'fs/promises';
+import { NextResponse } from 'next/server';
 import path from 'path';
+import fsp from 'fs/promises';
+import fs from 'fs';
 
-const SERVERS_DIRECTORY = process.cwd();
+const BASE_DIR = process.cwd();
 
-async function getFiles(req: NextRequest, { params }: { params: { path: string[] } }) {
-    const serverId = params.path[0];
-    const decodedPath = params.path.slice(1).map(p => decodeURIComponent(p)).join('/');
-    const serverPath = path.join(SERVERS_DIRECTORY, serverId);
-    const requestedPath = path.join(serverPath, decodedPath);
+const getExistingServers = () => {
+    const ignored = new Set(['.next', 'node_modules', 'public', 'src', '.git', 'app', 'logs', 'temp_uploads']);
+    try {
+        return fs.readdirSync(BASE_DIR, { withFileTypes: true })
+            .filter(e => e.isDirectory() && !e.name.startsWith('.') && !ignored.has(e.name))
+            .map(e => e.name);
+    } catch { return []; }
+};
 
-    // Security check to prevent path traversal
-    if (!requestedPath.startsWith(serverPath)) {
+export async function GET(request: Request, { params }: { params: { path: string[] } }) {
+    const pathSegments = params.path || [];
+    const [serverId, ...subpathParts] = pathSegments;
+    const subpath = subpathParts.join('/') || '';
+
+    if (!serverId || !getExistingServers().includes(serverId)) {
+        return NextResponse.json({ message: 'Servidor não encontrado.' }, { status: 404 });
+    }
+
+    const serverDir = path.resolve(BASE_DIR, serverId);
+    const requestedPath = subpath ? path.resolve(serverDir, subpath) : serverDir;
+
+    if (!requestedPath.startsWith(serverDir)) {
         return NextResponse.json({ message: 'Acesso negado.' }, { status: 403 });
     }
 
-    const isFileContentRequest = req.nextUrl.searchParams.get('content') === 'true';
-
     try {
-        const stats = await fs.stat(requestedPath);
+        const stats = await fsp.stat(requestedPath);
 
-        if (isFileContentRequest) {
-            if (stats.isDirectory()) {
-                return NextResponse.json({ message: 'O caminho especificado é um diretório, não um arquivo.' }, { status: 400 });
-            }
-            const content = await fs.readFile(requestedPath, 'utf-8');
-            return new NextResponse(content, { headers: { 'Content-Type': 'text/plain' } });
-        } else {
-            if (!stats.isDirectory()) {
-                 return NextResponse.json([]);
-            }
-            const items = await fs.readdir(requestedPath, { withFileTypes: true });
-            const fileDetails = await Promise.all(
-                items.map(async item => {
-                    const itemPath = path.join(requestedPath, item.name);
+        if (stats.isDirectory()) {
+            const dirents = await fsp.readdir(requestedPath, { withFileTypes: true });
+            const files = await Promise.all(
+                dirents.map(async (dirent) => {
+                    const filePath = path.join(requestedPath, dirent.name);
                     try {
-                        const itemStats = await fs.stat(itemPath);
+                        const fileStats = await fsp.stat(filePath);
                         return {
-                            name: item.name,
-                            isDirectory: item.isDirectory(),
-                            size: itemStats.size,
-                            lastModified: itemStats.mtime.toISOString(),
+                            name: dirent.name,
+                            isDirectory: dirent.isDirectory(),
+                            size: fileStats.size,
+                            lastModified: fileStats.mtime.toISOString(),
                         };
                     } catch {
-                        return {
-                            name: item.name,
-                            isDirectory: item.isDirectory(),
-                            size: 0,
-                            lastModified: new Date(0).toISOString(),
-                        };
+                        return { name: dirent.name, isDirectory: dirent.isDirectory(), size: 0, lastModified: new Date(0).toISOString() };
                     }
                 })
             );
-            return NextResponse.json(fileDetails.sort((a, b) => (b.isDirectory ? 1 : -1) - (a.isDirectory ? 1 : -1) || a.name.localeCompare(b.name)));
+            files.sort((a, b) => {
+                if (a.isDirectory && !b.isDirectory) return -1;
+                if (!a.isDirectory && b.isDirectory) return 1;
+                return a.name.localeCompare(b.name);
+            });
+            return NextResponse.json(files);
+
+        } else if (stats.isFile()) {
+            const content = await fsp.readFile(requestedPath, 'utf8');
+            return new Response(content, { headers: { 'Content-Type': 'text/plain' } });
         }
+
+        return NextResponse.json({ message: 'Tipo de arquivo não suportado.' }, { status: 400 });
+
     } catch (error: any) {
         if (error.code === 'ENOENT') {
-            return NextResponse.json([]); // Return empty array if path not found
+            return NextResponse.json({ message: 'Caminho não encontrado.' }, { status: 404 });
         }
-        console.error('API Error:', error);
-        return NextResponse.json({ message: error.message || 'Erro interno do servidor.' }, { status: 500 });
+        console.error('File API Error:', error);
+        return NextResponse.json({ message: `Falha ao acessar o caminho: ${error.message}` }, { status: 500 });
     }
 }
-
-export { getFiles as GET };
